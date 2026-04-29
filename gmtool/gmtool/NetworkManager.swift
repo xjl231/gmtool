@@ -6,13 +6,13 @@ import SwiftUI
 enum LogLevel {
     case normal, warning, error, success, system
     
-    var color: Color {
+    var color: NSColor {
         switch self {
-        case .warning: return .yellow
-        case .error: return .red
-        case .success: return .green
-        case .system: return .secondary
-        case .normal: return .primary
+        case .warning: return .systemYellow
+        case .error: return .systemRed
+        case .success: return .systemGreen
+        case .system: return .secondaryLabelColor
+        case .normal: return .textColor
         }
     }
 }
@@ -24,21 +24,46 @@ struct PerformanceData {
     var drawCall: String = "0"
 }
 
-struct LogItem: Identifiable, Hashable {
-    let id = UUID()
-    let text: String
-    let level: LogLevel
-}
-
-struct ClientSession: Identifiable, Hashable {
-    var id: UUID = UUID()
+class ClientSession: Identifiable, ObservableObject, Hashable {
+    let id: UUID = UUID()
     let endpoint: String
-    var isActive: Bool = true
-    var logs: [LogItem] = []
-    var perfData: PerformanceData = PerformanceData()
+    
+    @Published var isActive: Bool = true
+    @Published var perfData: PerformanceData = PerformanceData()
+    
+    // 🌟 核心修复：心跳触发器。每次数值变动，强制刷新UI
+    @Published var updateTrigger: Int = 0
+    
+    var richLogs = NSMutableAttributedString()
+    
+    init(endpoint: String) { self.endpoint = endpoint }
     
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
     static func == (lhs: ClientSession, rhs: ClientSession) -> Bool { lhs.id == rhs.id }
+    
+    func appendLog(message: String, level: LogLevel) {
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyyy-MM-dd "
+        
+        var finalMessage = message
+        if message.hasPrefix("[") {
+            finalMessage.insert(contentsOf: dateFormatter.string(from: Date()), at: finalMessage.index(after: finalMessage.startIndex))
+        } else {
+            let tf = DateFormatter(); tf.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            finalMessage = "[\(tf.string(from: Date()))] \(message)"
+        }
+        
+        let attrs: [NSAttributedString.Key: Any] = [.foregroundColor: level.color, .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
+        let attrStr = NSAttributedString(string: finalMessage + "\n", attributes: attrs)
+        
+        DispatchQueue.main.async {
+            self.richLogs.append(attrStr)
+            if self.richLogs.length > 200_000 { self.richLogs.deleteCharacters(in: NSRange(location: 0, length: 50_000)) }
+            
+            // 🌟 增加心跳，强制 SwiftUI 重绘组件
+            self.updateTrigger += 1
+        }
+    }
 }
 
 class NetworkManager: ObservableObject {
@@ -47,11 +72,13 @@ class NetworkManager: ObservableObject {
     private var buffers: [UUID: Data] = [:]
     private let queue = DispatchQueue(label: "GMTool.TCPServerQueue")
     
-    private let maxLogLimit = 1500 // 依然保留1500条上限保护内存
-    
     @Published var isListening: Bool = false
     @Published var sessions: [ClientSession] = []
-    @Published var systemLogs: [LogItem] = []
+    
+    // 🌟 系统日志的心跳触发器
+    @Published var systemUpdateTrigger: Int = 0
+    var systemLogs = NSMutableAttributedString()
+    let systemSessionId = UUID()
     
     init() { startListening(on: 37403) }
 
@@ -77,16 +104,16 @@ class NetworkManager: ObservableObject {
             }
             listener?.newConnectionHandler = { [weak self] conn in self?.handleNewConnection(conn) }
             listener?.start(queue: queue)
-        } catch {
-            appendSystemLog("❌ 初始化监听异常: \(error.localizedDescription)", level: .error)
-        }
+        } catch { appendSystemLog("❌ 初始化监听异常: \(error.localizedDescription)", level: .error) }
     }
 
     private func handleNewConnection(_ connection: NWConnection) {
-        let id = UUID()
         let endpointString = "\(connection.endpoint)"
+        let newSession = ClientSession(endpoint: endpointString)
+        let id = newSession.id
+        
         DispatchQueue.main.async {
-            self.sessions.append(ClientSession(id: id, endpoint: endpointString))
+            self.sessions.append(newSession)
             self.connections[id] = connection
             self.buffers[id] = Data()
             self.appendSystemLog("👋 客户端接入: \(endpointString)", level: .success)
@@ -112,9 +139,7 @@ class NetworkManager: ObservableObject {
     private func receiveData(for id: UUID) {
         guard let connection = connections[id] else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            if let data = data, !data.isEmpty {
-                self?.processIncomingData(id: id, newData: data)
-            }
+            if let data = data, !data.isEmpty { self?.processIncomingData(id: id, newData: data) }
             if isComplete { connection.cancel() }
             else if error == nil { self?.receiveData(for: id) }
         }
@@ -142,7 +167,6 @@ class NetworkManager: ObservableObject {
 
                 if let event = dict["event"] as? String {
                     if event == "log", let logText = dict["text"] as? String {
-                        
                         var logLevel: LogLevel = .normal
                         let lowerText = logText.lowercased()
                         if lowerText.contains("connect") || lowerText.contains("GameApp") { logLevel = .success}
@@ -150,11 +174,8 @@ class NetworkManager: ObservableObject {
                             let lowerType = type.lowercased()
                             if lowerType.contains("warning") { logLevel = .warning }
                             else if lowerType.contains("error") || lowerType.contains("exception") || lowerType.contains("fail") { logLevel = .error }
-//                            else if lowerType.contains("connect") || lowerType.contains("GameApp") { logLevel = .success}
                         }
-                        
-                        
-                        DispatchQueue.main.async { self.appendClientLog(id: id, message: logText, level: logLevel) }
+                        if let session = sessions.first(where: { $0.id == id }) { session.appendLog(message: logText, level: logLevel) }
                     } else if event == "stats" {
                         DispatchQueue.main.async { self.updatePerformance(id: id, text: validJSONString) }
                     }
@@ -169,9 +190,9 @@ class NetworkManager: ObservableObject {
             if !plainText.isEmpty {
                 let lower = plainText.lowercased()
                 let isPerf = lower.contains("fps") && (lower.contains("mem") || lower.contains("mono") || lower.contains("drawcall"))
-                
-                DispatchQueue.main.async {
-                    if isPerf { self.updatePerformance(id: id, text: plainText); hasProcessedAnyJSON = true }
+                if isPerf {
+                    DispatchQueue.main.async { self.updatePerformance(id: id, text: plainText) }
+                    hasProcessedAnyJSON = true
                 }
             }
         }
@@ -196,11 +217,11 @@ class NetworkManager: ObservableObject {
     }
 
     private func updatePerformance(id: UUID, text: String) {
-        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
-        let fps = extractMetric(text, keyword: "fps"); if !fps.isEmpty { sessions[index].perfData.fps = fps }
-        let mem = extractMetric(text, keyword: "mem"); if !mem.isEmpty { sessions[index].perfData.mem = mem + " MB" }
-        let mono = extractMetric(text, keyword: "mono"); if !mono.isEmpty { sessions[index].perfData.monoHeap = mono + " MB" }
-        let drawcall = extractMetric(text, keyword: "drawcall"); if !drawcall.isEmpty { sessions[index].perfData.drawCall = drawcall }
+        guard let session = sessions.first(where: { $0.id == id }) else { return }
+        let fps = extractMetric(text, keyword: "fps"); if !fps.isEmpty { session.perfData.fps = fps }
+        let mem = extractMetric(text, keyword: "mem"); if !mem.isEmpty { session.perfData.mem = mem + " MB" }
+        let mono = extractMetric(text, keyword: "mono"); if !mono.isEmpty { session.perfData.monoHeap = mono + " MB" }
+        let drawcall = extractMetric(text, keyword: "drawcall"); if !drawcall.isEmpty { session.perfData.drawCall = drawcall }
     }
     
     private func extractMetric(_ text: String, keyword: String) -> String {
@@ -213,29 +234,23 @@ class NetworkManager: ObservableObject {
     }
 
     private func updateSessionStatus(id: UUID, active: Bool) {
-        if let index = sessions.firstIndex(where: { $0.id == id }) { sessions[index].isActive = active }
-    }
-
-    private func appendClientLog(id: UUID, message: String, level: LogLevel = .normal) {
-        if let index = sessions.firstIndex(where: { $0.id == id }) {
-            let dateFormatter = DateFormatter(); dateFormatter.dateFormat = "yyyy-MM-dd "
-            var finalMessage = message
-            if message.hasPrefix("[") {
-                finalMessage.insert(contentsOf: dateFormatter.string(from: Date()), at: finalMessage.index(after: finalMessage.startIndex))
-            } else {
-                let tf = DateFormatter(); tf.dateFormat = "yyyy-MM-dd HH:mm:ss"
-                finalMessage = "[\(tf.string(from: Date()))] \(message)"
-            }
-            
-            sessions[index].logs.append(LogItem(text: finalMessage, level: level))
-            if sessions[index].logs.count > maxLogLimit { sessions[index].logs.removeFirst(500) }
+        if let session = sessions.first(where: { $0.id == id }) {
+            DispatchQueue.main.async { session.isActive = active }
         }
     }
 
     private func appendSystemLog(_ log: String, level: LogLevel = .system) {
         let tf = DateFormatter(); tf.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        systemLogs.append(LogItem(text: "[\(tf.string(from: Date()))] \(log)", level: level))
-        if systemLogs.count > maxLogLimit { systemLogs.removeFirst(500) }
+        let attrs: [NSAttributedString.Key: Any] = [.foregroundColor: level.color, .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
+        let attrStr = NSAttributedString(string: "[\(tf.string(from: Date()))] \(log)\n", attributes: attrs)
+        
+        DispatchQueue.main.async {
+            self.systemLogs.append(attrStr)
+            if self.systemLogs.length > 200_000 { self.systemLogs.deleteCharacters(in: NSRange(location: 0, length: 50_000)) }
+            
+            // 🌟 增加心跳，强制重绘
+            self.systemUpdateTrigger += 1
+        }
     }
     
     func clearDisconnectedSessions() { sessions.removeAll { !$0.isActive } }
